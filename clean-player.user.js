@@ -130,20 +130,42 @@
   }
 
   /* ---------- 3) الانتظار لحين ظهور المشغّل ثم استبدال الصفحة ---------- */
-  var tries = 0;
-  var timer = setInterval(function () {
-    tries++;
+  var scanDone = false;
+  var scanTimer = null;
+  var scanObserver = null;
+  var scanStarted = Date.now();
+
+  function scanForSources() {
+    if (scanDone || !document.documentElement) return;
     var srcs = [];
-    try {
-      srcs = extract(document.documentElement.outerHTML, location.href);
-    } catch (e) {}
+    try { srcs = extract(document.documentElement.outerHTML, location.href); } catch (e) {}
     if (srcs.length) {
-      clearInterval(timer);
+      scanDone = true;
+      if (scanTimer) clearInterval(scanTimer);
+      if (scanObserver) scanObserver.disconnect();
       render(srcs);
-    } else if (tries > 25) {
-      clearInterval(timer);
+      return;
     }
-  }, 300);
+    // Keep watching dynamic player tabs/scripts, but stop after 60 seconds.
+    if (Date.now() - scanStarted > 60000) {
+      if (scanTimer) clearInterval(scanTimer);
+      if (scanObserver) scanObserver.disconnect();
+    }
+  }
+
+  scanTimer = setInterval(scanForSources, 500);
+  var attachObserver = setInterval(function () {
+    if (!document.documentElement) return;
+    clearInterval(attachObserver);
+    try {
+      scanObserver = new MutationObserver(scanForSources);
+      scanObserver.observe(document.documentElement, {
+        subtree: true, childList: true, attributes: true,
+        attributeFilter: ['data-url','data-mobile-url','data-path','data-mobile-path','src','href']
+      });
+    } catch (e) {}
+    scanForSources();
+  }, 100);
 
   function render(srcs) {
     var list = srcs.map(function (s, i) {

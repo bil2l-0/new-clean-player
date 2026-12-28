@@ -41,7 +41,7 @@ function isPublicAddress(address) {
   }
   if (family === 6) {
     const x = address.toLowerCase();
-    return x.startsWith('2') || x.startsWith('3'); // global unicast 2000::/3 only
+    return (x.startsWith('2') || x.startsWith('3')) && !x.startsWith('2001:db8:'); // global unicast, excluding documentation prefix
   }
   return false;
 }
@@ -62,13 +62,17 @@ async function assertPublicUrl(value) {
 
 async function safeFetch(value, options) {
   let current = String(value);
+  let previousOrigin = '';
   for (let hop = 0; hop <= 8; hop++) {
     const u = await assertPublicUrl(current);
-    const response = await fetch(u.href, { ...options, redirect: 'manual' });
+    const headers = { ...(options.headers || {}) };
+    if (previousOrigin && previousOrigin !== u.origin) delete headers.Cookie;
+    const response = await fetch(u.href, { ...options, headers, redirect: 'manual' });
     if (![301,302,303,307,308].includes(response.status)) return response;
     const location = response.headers.get('location');
     if (!location) return response;
     try { await response.arrayBuffer(); } catch (_) {}
+    previousOrigin = u.origin;
     current = new URL(location, u).href;
   }
   throw new Error('Too many redirects');

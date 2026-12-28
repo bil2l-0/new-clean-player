@@ -655,6 +655,18 @@ var v=document.getElementById("v"),sel=document.getElementById("src"),msg=docume
 var hls=null,curIdx=-1,triedProxy=false;
 function say(t){if(!t){msg.style.display="none";return}msg.textContent=t;msg.style.display="block"}
 function diag(s,cb){fetch(s.url+"&info=1").then(function(r){return r.json()}).then(cb).catch(function(){cb(null)})}
+function nativeLoad(idx,useProxy){
+  var s=SOURCES[idx];if(!s)return;
+  var sourceUrl=useProxy?s.url:s.raw;
+  var onError=function(){
+    v.removeEventListener("error",onError);
+    if(!useProxy)load(idx,true);
+    else if(idx+1<SOURCES.length)load(idx+1,false);
+    else say("تعذّر تشغيل البث — "+s.label);
+  };
+  v.addEventListener("error",onError);
+  v.src=sourceUrl;v.load();v.play().catch(function(){});
+}
 function load(idx,useProxy){
   curIdx=idx;var s=SOURCES[idx];if(!s)return;
   triedProxy=!!useProxy;say("");
@@ -678,9 +690,9 @@ function load(idx,useProxy){
     var sc=document.createElement("script");
     sc.src="https://unpkg.com/hls.js@1/dist/hls.min.js";
     sc.onload=function(){load(idx,useProxy)};
-    sc.onerror=function(){v.src=url;v.play().catch(function(){})};
+    sc.onerror=function(){nativeLoad(idx,useProxy)};
     document.head.appendChild(sc);
-  } else { v.src=url; v.play().catch(function(){}) }
+  } else { nativeLoad(idx,useProxy) }
 }
 tog.addEventListener("click",function(){if(curIdx>=0)load(curIdx,!triedProxy)});
 sel.addEventListener("change",function(){load(parseInt(sel.value,10)||0,false)});

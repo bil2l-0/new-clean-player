@@ -290,6 +290,7 @@ function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method
     if ($redirects > 8) return ['status' => 0, 'url' => $url, 'contentType' => '', 'body' => '', 'err' => 'too many redirects', 'headers' => [], 'setCookie' => []];
     try { cpAssertPublicUrl($url); } catch (Throwable $e) { return ['status' => 0, 'url' => $url, 'contentType' => '', 'body' => '', 'err' => $e->getMessage(), 'headers' => [], 'setCookie' => []]; }
     $headers = ['Accept: ' . $accept, 'Accept-Language: ar,en;q=0.9'];
+    $initialOrigin = originOfUrl($url);
     if ($referer) {
         $headers[] = 'Referer: ' . $referer;
         $o = originOfUrl($referer);
@@ -336,7 +337,11 @@ function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method
         curl_close($ch);
         if ($res['status'] >= 300 && $res['status'] < 400 && !empty($respHeaders['location'][0])) {
             $next = absUrl($respHeaders['location'][0], $url);
-            return httpGet($next, $referer, $UA, $timeout, $extraHeaders, $method, $accept, $redirects + 1);
+            $nextHeaders = $extraHeaders;
+            if (originOfUrl($next) !== $initialOrigin) {
+                $nextHeaders = array_values(array_filter($nextHeaders, function ($h) { return stripos($h, 'Cookie:') !== 0; }));
+            }
+            return httpGet($next, $referer, $UA, $timeout, $nextHeaders, $method, $accept, $redirects + 1);
         }
         return $res;
     }
@@ -378,7 +383,12 @@ function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method
             }
         }
         $ct = $hdr['content-type'][0] ?? '';
-        if ($status >= 300 && $status < 400 && $loc) { $cur = absUrl($loc, $cur); try { cpAssertPublicUrl($cur); } catch (Throwable $e) { return ['status'=>0,'url'=>$cur,'contentType'=>'','body'=>'','err'=>$e->getMessage(),'headers'=>[],'setCookie'=>[]]; } continue; }
+        if ($status >= 300 && $status < 400 && $loc) {
+            $cur = absUrl($loc, $cur);
+            try { cpAssertPublicUrl($cur); } catch (Throwable $e) { return ['status'=>0,'url'=>$cur,'contentType'=>'','body'=>'','err'=>$e->getMessage(),'headers'=>[],'setCookie'=>[]]; }
+            if (originOfUrl($cur) !== $initialOrigin) $headers = array_values(array_filter($headers, function ($h) { return stripos($h, 'Cookie:') !== 0; }));
+            continue;
+        }
         return [
             'status' => $status, 'url' => $cur, 'contentType' => $ct,
             'body' => $body === false ? '' : $body, 'err' => '',

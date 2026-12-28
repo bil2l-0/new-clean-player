@@ -1,0 +1,48 @@
+Clean Player v2.0 — تحديث توافق مشغّل SirTV
+================================================
+
+المشكلة اللي كانت:
+  Clean Player كان يبحث في صفحة المشغّل عن data-path أو data-mobile-path فقط،
+  لكن صفحة SirTV الحالية (playerv5.php / playervv5.php) تستخدم:
+      data-url  و  data-mobile-url
+  فكان يطلع: stream path not found in player page
+
+اللي انصلح في هذا الإصدار:
+  1. القارئ الجديد يقرأ كل هذي الخصائص:
+       - data-url / data-mobile-url        (بنية SirTV الحالية)
+       - data-path / data-mobile-path      (البنية القديمة)
+       - data-src / data-stream / data-hls / data-link / data-file ...
+       - أي data-* قيمته فيها .m3u8
+  2. يفكّ أيضاً الـ blob المشفّر XOR  (tabsConfig → tabs[].url / mobile_url)
+     يعني حتى لو تغيّرت أسماء الخصائص، المصدر يطلع من الـ JSON.
+  3. يلتقط روابط m3u8 الظاهرة بأي مكان داخل الصفحة كخط أخير.
+  4. يتبع سلسلة الصفحات كاملة:
+       صفحة المباراة (siretv.kora-live.app/?m=...)
+         → /hard/xxxx.html  (بما فيها meta refresh و location.replace)
+         → playerv5.php
+         → رابط البث
+     ويجرب مسار التطبيق (APP_PLAYER → playervv5.php) إذا كان موجود.
+
+الملفات:
+  clean-player.user.js                  سكربت Tampermonkey (يعمل داخل المتصفح)
+  self-hosted/node/server.js            مشغّل Node بدون أي مكتبات
+  self-hosted/php/index.php             نسخة PHP للاستضافة المشتركة
+
+التشغيل — Node:
+  node server.js
+  ثم افتح:  http://localhost:3000
+  الصق رابط المباراة أو رابط المشغّل أو رقم المباراة، واضغط تشغيل.
+
+التشغيل — PHP:
+  ارفع index.php إلى موقعك وافتحه.
+  (يشتغل بـ curl أو file_get_contents — أي واحد متوفر في الاستضافة)
+
+السكربت (Tampermonkey):
+  1. نزّل Tampermonkey (كمبيوتر: Chrome/Edge · أندرويد: Firefox أو Kiwi)
+  2. Create a new script → الصق محتوى clean-player.user.js → احفظ
+  3. افتح رابط المشغّل عادي → تفتح لك واجهة نظيفة بدون إعلانات
+
+نقاط مهمة:
+  - في صفحة المشغّل فيه أكثر من مصدر (سيرفر/جودة) — القائمة فوق تختار بينها.
+  - البروكسي مدمج في السيرفر و PHP: يجرب المباشر أولاً، وإذا فشل يمر عبر البروكسي.
+  - الرابط الأصلي يفضل موجود كزر «الصفحة الأصلية» في الواجهة.

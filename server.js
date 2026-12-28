@@ -397,6 +397,22 @@ function diag(s, cb){
   fetch(s.url + '&info=1').then(function(r){ return r.json(); }).then(cb).catch(function(){ cb(null); });
 }
 
+function nativeLoad(idx, useProxy){
+  var s = SOURCES[idx];
+  if(!s) return;
+  var sourceUrl = useProxy ? s.url : s.raw;
+  var onError = function(){
+    v.removeEventListener('error', onError);
+    if(!useProxy) load(idx, true);
+    else if(idx + 1 < SOURCES.length) load(idx + 1, false);
+    else say('تعذّر تشغيل البث — ' + s.label);
+  };
+  v.addEventListener('error', onError);
+  v.src = sourceUrl;
+  v.load();
+  v.play().catch(function(){});
+}
+
 function load(idx, useProxy){
   curIdx = idx;
   var s = SOURCES[idx];
@@ -425,11 +441,10 @@ function load(idx, useProxy){
     var sc = document.createElement('script');
     sc.src = 'https://unpkg.com/hls.js@1/dist/hls.min.js';
     sc.onload = function(){ load(idx, useProxy); };
-    sc.onerror = function(){ v.src = url; v.play().catch(function(){}); };
+    sc.onerror = function(){ nativeLoad(idx, useProxy); };
     document.head.appendChild(sc);
   } else {
-    v.src = url;
-    v.play().catch(function(){});
+    nativeLoad(idx, useProxy);
   }
 }
 

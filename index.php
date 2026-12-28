@@ -27,11 +27,23 @@ function absUrl($u, $base) {
     $b = parse_url($base);
     if (!$b || empty($b['host'])) return $u;
     $scheme = $b['scheme'] ?? 'https';
+    $host = $b['host'] . (isset($b['port']) ? ':' . $b['port'] : '');
     if (strpos($u, '//') === 0) return $scheme . ':' . $u;
-    if (strpos($u, '/') === 0) return $scheme . '://' . $b['host'] . (isset($b['port']) ? ':' . $b['port'] : '') . $u;
+    if (strpos($u, '/') === 0) return $scheme . '://' . $host . $u;
     $path = $b['path'] ?? '/';
+    // استعلام/جزء فقط: ?x=1 أو #frag
+    if ($u !== '' && ($u[0] === '?' || $u[0] === '#')) return $scheme . '://' . $host . $path . $u;
     $dir = substr($path, 0, strrpos($path, '/') + 1);
-    return $scheme . '://' . $b['host'] . (isset($b['port']) ? ':' . $b['port'] : '') . $dir . $u;
+    $full = $dir . $u;
+    // تطبيع مقاطع ./ و ../
+    $parts = [];
+    foreach (explode('/', $full) as $seg) {
+        if ($seg === '..') { if (count($parts) > 1) array_pop($parts); }
+        elseif ($seg !== '.' && $seg !== '') $parts[] = $seg;
+    }
+    $norm = '/' . implode('/', $parts);
+    if (strpos($full, '/', 1) !== false && substr($full, -1) === '/') $norm .= '/';
+    return $scheme . '://' . $host . $norm;
 }
 
 function parseAttrs($tag) {
@@ -201,13 +213,35 @@ function outboundProxy() {
     return '';
 }
 
-function httpGet($url, $referer, $UA, $timeout = 20) {
-    $headers = ['Accept: text/html,application/xhtml+xml,*/*;q=0.8', 'Accept-Language: ar,en;q=0.9'];
-    if ($referer) $headers[] = 'Referer: ' . $referer;
-    $proxy = outboundProxy();
+/** يراعي NO_PROXY حتى لا تمر طلبات المضيفات المحلية عبر بروكسي البيئة */
+function proxyForUrl($url) {
+    $p = outboundProxy();
+    if ($p === '') return '';
+    $np = (string)(getenv('NO_PROXY') ?: getenv('no_proxy') ?: '');
+    $host = strtolower((string)(parse_url($url, PHP_URL_HOST) ?: ''));
+    if ($host !== '' && $np !== '') {
+        foreach (preg_split('/\s*,\s*/', $np) as $item) {
+            $item = strtolower(trim($item, " .\t\n"));
+            if ($item === '') continue;
+            if ($item === '*' || $host === $item || substr($host, -strlen($item) - 1) === '.' . $item) return '';
+        }
+    }
+    return $p;
+}
+
+function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method = 'GET', $accept = '*/*') {
+    $headers = ['Accept: ' . $accept, 'Accept-Language: ar,en;q=0.9'];
+    if ($referer) {
+        $headers[] = 'Referer: ' . $referer;
+        $o = originOfUrl($referer);
+        if ($o) $headers[] = 'Origin: ' . $o;
+    }
+    foreach ($extraHeaders as $h) $headers[] = $h;
+    $proxy = proxyForUrl($url);
 
     if (function_exists('curl_init')) {
         $ch = curl_init($url);
+        $respHeaders = [];
         $opts = [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => true,
@@ -217,8 +251,18 @@ function httpGet($url, $referer, $UA, $timeout = 20) {
             CURLOPT_USERAGENT => $UA,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_ENCODING => '',
         ];
+        if ($method === 'HEAD') $opts[CURLOPT_NOBODY] = true;
         if ($proxy) $opts[CURLOPT_PROXY] = $proxy;
+        $opts[CURLOPT_HEADERFUNCTION] = function ($ch, $line) use (&$respHeaders) {
+            $len = strlen($line);
+            if (strpos($line, ':') !== false) {
+                [$k, $v] = explode(':', $line, 2);
+                $respHeaders[strtolower(trim($k))][] = trim($v);
+            }
+            return $len;
+        };
         curl_setopt_array($ch, $opts);
         $body = curl_exec($ch);
         $res = [
@@ -227,6 +271,8 @@ function httpGet($url, $referer, $UA, $timeout = 20) {
             'contentType' => (string)curl_getinfo($ch, CURLINFO_CONTENT_TYPE),
             'body' => $body === false ? '' : $body,
             'err' => $body === false ? (curl_error($ch) ?: 'curl error') : '',
+            'headers' => $respHeaders,
+            'setCookie' => $respHeaders['set-cookie'] ?? [],
         ];
         curl_close($ch);
         return $res;
@@ -237,7 +283,7 @@ function httpGet($url, $referer, $UA, $timeout = 20) {
     $lastErr = '';
     for ($i = 0; $i < 8; $i++) {
         $httpOpts = [
-            'method' => 'GET',
+            'method' => $method,
             'header' => implode("\r\n", $headers),
             'user_agent' => $UA,
             'timeout' => $timeout,
@@ -257,20 +303,45 @@ function httpGet($url, $referer, $UA, $timeout = 20) {
             ? (http_get_last_response_headers() ?: [])
             : (isset($http_response_header) ? $http_response_header : []);
         if ($body === false && empty($respHeaders)) { $lastErr = 'request failed'; break; }
-        $status = 0; $loc = ''; $ct = '';
+        $status = 0; $loc = ''; $ct = ''; $hdr = [];
         foreach ($respHeaders as $h) {
             if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) $status = (int)$m[1];
             elseif (stripos($h, 'Location:') === 0) $loc = trim(substr($h, 9));
-            elseif (stripos($h, 'Content-Type:') === 0) $ct = trim(substr($h, 13));
+            else {
+                if (strpos($h, ':') !== false) {
+                    [$k, $v] = explode(':', $h, 2);
+                    $hdr[strtolower(trim($k))][] = trim($v);
+                }
+            }
         }
+        $ct = $hdr['content-type'][0] ?? '';
         if ($status >= 300 && $status < 400 && $loc) { $cur = absUrl($loc, $cur); continue; }
-        return ['status' => $status, 'url' => $cur, 'contentType' => $ct, 'body' => $body === false ? '' : $body, 'err' => ''];
+        return [
+            'status' => $status, 'url' => $cur, 'contentType' => $ct,
+            'body' => $body === false ? '' : $body, 'err' => '',
+            'headers' => $hdr, 'setCookie' => $hdr['set-cookie'] ?? [],
+        ];
     }
-    return ['status' => 0, 'url' => $cur, 'contentType' => '', 'body' => '', 'err' => $lastErr ?: 'too many redirects'];
+    return ['status' => 0, 'url' => $cur, 'contentType' => '', 'body' => '', 'err' => $lastErr ?: 'too many redirects', 'headers' => [], 'setCookie' => []];
+}
+
+function originOfUrl($u) {
+    $p = parse_url($u);
+    if (empty($p['host'])) return '';
+    return (($p['scheme'] ?? 'https') . '://' . $p['host'] . (isset($p['port']) ? ':' . $p['port'] : ''));
 }
 
 function fetchPage($url, $referer, $UA) {
-    $r = httpGet($url, $referer, $UA, 20);
+    $st = cpStateLoad();
+    $host = parse_url($url, PHP_URL_HOST) ?: '';
+    $extra = [];
+    $ck = (string)($st['cookies'][$host] ?? '');
+    if ($ck !== '') $extra[] = 'Cookie: ' . $ck;
+    $r = httpGet($url, $referer, $UA, 20, $extra, 'GET', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
+    if ($host !== '') {
+        cpAbsorbCookies($host, $st, $r['setCookie'] ?? []);
+        cpStateSave($st);
+    }
     return ['text' => $r['body'], 'url' => $r['url'], 'err' => $r['err'], 'status' => $r['status']];
 }
 
@@ -302,39 +373,176 @@ function resolveSources($startUrl, $matchId, $UA) {
 }
 
 /* ------------------------------------------------------------------ *
- *  بروكسي HLS
+ *  بروكسي HLS — v3
+ *  أنماط Referer تلقائية (رابط الصفحة → أصل المضيف → بدون) + كوكيز + Range
  * ------------------------------------------------------------------ */
-if (isset($_GET['proxy'])) {
-    $target = $_GET['u'] ?? '';
-    if (!preg_match('#^https?://#i', $target)) { http_response_code(400); exit('bad url'); }
-    $referer = $_GET['r'] ?? 'https://912acsss8af382.siiir.online/';
-    $r = httpGet($target, $referer, $UA, 25);
-    if ($r['err'] || $r['body'] === '') { http_response_code(502); exit('proxy error'); }
-    $body = $r['body'];
-    $ct = $r['contentType'];
-    header('Access-Control-Allow-Origin: *');
-    header('Cache-Control: no-cache');
-    $isM3u8 = stripos($ct, 'mpegurl') !== false || preg_match('/\.m3u8(\?|$)/i', $target);
-    if (!$isM3u8) {
-        header('Content-Type: ' . ($ct ?: 'application/octet-stream'));
-        echo $body;
-        exit;
-    }
-    header('Content-Type: application/vnd.apple.mpegurl');
-    $base = $target;
-    $prox = function ($u) use ($base, $referer) {
-        return '?proxy=1&u=' . rawurlencode(absUrl($u, $base)) . '&r=' . rawurlencode($referer);
-    };
-    $lines = preg_split('/\r?\n/', $body);
-    foreach ($lines as $line) {
-        $s = trim($line);
-        if ($s === '') { echo $line, "\n"; continue; }
-        if ($s[0] === '#') {
-            echo preg_replace_callback('/URI="([^"]+)"/', function ($m) use ($prox) { return 'URI="' . $prox($m[1]) . '"'; }, $line), "\n";
-        } else {
-            echo $prox($s), "\n";
+function cpStateFile() {
+    $dir = sys_get_temp_dir();
+    if (!$dir || !is_dir($dir) || !is_writable($dir)) $dir = __DIR__;
+    return rtrim($dir, '/') . '/.clean-player-state.json';
+}
+
+function cpStateLoad() {
+    $j = @json_decode((string)@file_get_contents(cpStateFile()), true);
+    if (!is_array($j)) return ['policy' => [], 'cookies' => []];
+    return ['policy' => (array)($j['policy'] ?? []), 'cookies' => (array)($j['cookies'] ?? [])];
+}
+
+function cpStateSave($st) {
+    if (count($st['policy']) > 200) $st['policy'] = array_slice($st['policy'], -100, null, true);
+    if (count($st['cookies']) > 200) $st['cookies'] = array_slice($st['cookies'], -100, null, true);
+    @file_put_contents(cpStateFile(), json_encode($st), LOCK_EX);
+}
+
+function cpRefFor($mode, $target, $pageRef) {
+    if ($mode === 'page') return (string)$pageRef;
+    if ($mode === 'self') return originOfUrl($target) . '/';
+    return '';
+}
+
+function cpAbsorbCookies($host, &$st, $setCookies) {
+    if (!$setCookies) return;
+    $jar = [];
+    foreach (explode(';', (string)($st['cookies'][$host] ?? '')) as $kv) {
+        if (strpos($kv, '=') !== false) {
+            [$k, $v] = explode('=', trim($kv), 2);
+            if ($k !== '') $jar[$k] = $v;
         }
     }
+    foreach ($setCookies as $sc) {
+        $first = explode(';', (string)$sc)[0];
+        if (strpos($first, '=') !== false) {
+            [$k, $v] = explode('=', trim($first), 2);
+            if ($k !== '') $jar[$k] = $v;
+        }
+    }
+    $parts = [];
+    foreach (array_slice($jar, -30, null, true) as $k => $v) $parts[] = $k . '=' . $v;
+    $st['cookies'][$host] = implode('; ', $parts);
+}
+
+function upstreamFetch($target, $pageRef, $UA, $range = '', $method = 'GET', $timeout = 25) {
+    $host = parse_url($target, PHP_URL_HOST) ?: '';
+    $st = cpStateLoad();
+    $all = ['page', 'self', 'none'];
+    $order = $all;
+    $known = $st['policy'][$host] ?? '';
+    if ($known && in_array($known, $all, true)) $order = array_merge([$known], array_values(array_diff($all, [$known])));
+
+    $last = null; $lastMode = '';
+    foreach ($order as $mode) {
+        $ref = cpRefFor($mode, $target, $pageRef);
+        $extra = [];
+        if ($range !== '') $extra[] = 'Range: ' . $range;
+        $ck = (string)($st['cookies'][$host] ?? '');
+        if ($ck !== '') $extra[] = 'Cookie: ' . $ck;
+
+        $r = httpGet($target, $ref, $UA, $timeout, $extra, $method);
+        cpAbsorbCookies($host, $st, $r['setCookie'] ?? []);
+
+        $okBody = ($method === 'HEAD') || ($r['body'] !== '');
+        if (!$r['err'] && $r['status'] >= 200 && $r['status'] < 400 && $okBody) {
+            $st['policy'][$host] = $mode;
+            cpStateSave($st);
+            $r['mode'] = $mode;
+            return $r;
+        }
+        $last = $r; $lastMode = $mode;
+        if ($r['err'] || !in_array($r['status'], [400, 401, 403, 451], true)) break;
+    }
+
+    if (!$last) {
+        return ['status' => 0, 'url' => $target, 'contentType' => '', 'body' => '', 'err' => 'upstream failed', 'headers' => [], 'setCookie' => [], 'mode' => ''];
+    }
+    $last['mode'] = $lastMode;
+    return $last;
+}
+
+function rewritePlaylist($text, $base, $prox) {
+    $out = [];
+    foreach (preg_split('/\r?\n/', $text) as $line) {
+        $s = trim($line);
+        if ($s === '') { $out[] = $line; continue; }
+        if ($s[0] === '#') {
+            $line = preg_replace_callback('/URI="([^"]+)"/', function ($m) use ($prox) { return 'URI="' . $prox($m[1]) . '"'; }, $line);
+            $line = preg_replace_callback("/URI='([^']+)'/", function ($m) use ($prox) { return "URI='" . $prox($m[1]) . "'"; }, $line);
+            $out[] = $line;
+        } else {
+            $out[] = $prox($s);
+        }
+    }
+    return implode("\n", $out);
+}
+
+if (isset($_GET['proxy'])) {
+    while (ob_get_level()) @ob_end_clean();
+    header('Access-Control-Allow-Origin: *');
+    header('Access-Control-Allow-Headers: *');
+    header('Access-Control-Allow-Methods: GET,HEAD,OPTIONS');
+
+    $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+    if ($method === 'OPTIONS') { http_response_code(204); exit; }
+    if ($method !== 'GET' && $method !== 'HEAD') $method = 'GET';
+
+    $target = $_GET['u'] ?? '';
+    if (!preg_match('#^https?://#i', $target)) { http_response_code(400); exit('bad url'); }
+
+    $pageRef = $_GET['r'] ?? '';
+    $range = $_SERVER['HTTP_RANGE'] ?? '';
+
+    $r = upstreamFetch($target, $pageRef, $UA, $range, $method, 25);
+    $status = (int)($r['status'] ?? 0);
+
+    if (($_GET['info'] ?? '') === '1') {
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo json_encode([
+            'target' => $target,
+            'finalUrl' => $r['url'] ?: $target,
+            'status' => $status,
+            'contentType' => (string)($r['contentType'] ?? ''),
+            'mode' => (string)($r['mode'] ?? ''),
+            'range' => $range !== '',
+        ]);
+        exit;
+    }
+
+    if ($status < 200 || $status >= 400) {
+        http_response_code($status >= 400 ? $status : 502);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'upstream ' . $status . ($r['err'] ? ' — ' . $r['err'] : '');
+        exit;
+    }
+
+    $body = (string)$r['body'];
+    $ct = strtolower((string)($r['contentType'] ?? ''));
+    $finalUrl = $r['url'] ?: $target;
+
+    $isM3u8 = (strncmp(ltrim($body), '#EXTM3U', 7) === 0)
+        || strpos($ct, 'mpegurl') !== false
+        || preg_match('/\.m3u8(\?|#|$)/i', $finalUrl)
+        || preg_match('/\.m3u8(\?|#|$)/i', $target);
+
+    if ($method === 'HEAD') { http_response_code($status); exit; }
+
+    if ($isM3u8) {
+        header('Content-Type: application/vnd.apple.mpegurl');
+        header('Cache-Control: no-store');
+        $prox = function ($u) use ($finalUrl, $pageRef) {
+            $abs = absUrl($u, $finalUrl);
+            return '?proxy=1&u=' . rawurlencode($abs) . ($pageRef !== '' ? '&r=' . rawurlencode($pageRef) : '');
+        };
+        echo rewritePlaylist($body, $finalUrl, $prox);
+        exit;
+    }
+
+    http_response_code($status);
+    header('Content-Type: ' . ($r['contentType'] ?: 'application/octet-stream'));
+    header('Cache-Control: public, max-age=600');
+    if (!empty($r['headers']['content-range'][0])) header('Content-Range: ' . $r['headers']['content-range'][0]);
+    if (!empty($r['headers']['accept-ranges'][0])) header('Accept-Ranges: ' . $r['headers']['accept-ranges'][0]);
+    header('Content-Length: ' . strlen($body));
+    echo $body;
     exit;
 }
 
@@ -344,44 +552,80 @@ if (isset($_GET['proxy'])) {
 function esc($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 function renderPlayer($info, $self) {
+    $pageRef = (string)($info['pageUrl'] ?? '');
     $sources = [];
     foreach ($info['sources'] as $i => $s) {
         $sources[] = [
-            'url' => $self . '?proxy=1&u=' . rawurlencode($s['url']),
+            'url' => $self . '?proxy=1&u=' . rawurlencode($s['url']) . '&r=' . rawurlencode($pageRef),
             'raw' => $s['url'],
+            'ref' => $pageRef,
             'label' => ($s['name'] !== '' ? $s['name'] : 'سيرفر ' . ($i + 1)) . ($s['mobile'] ? ' · موبايل' : ''),
         ];
     }
     $opts = '';
     foreach ($sources as $i => $s) $opts .= '<option value="' . $i . '">' . esc($s['label']) . '</option>';
     $json = json_encode($sources, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    $orig = esc($info['pageUrl']);
+    $orig = esc($pageRef);
 
-    echo '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">',
-         '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Clean Player</title>',
-         '<style>*{box-sizing:border-box}html,body{margin:0;height:100%;background:#0b0b16;color:#eee;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,sans-serif}',
-         '.bar{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#14142a;border-bottom:1px solid #26264a;flex-wrap:wrap}',
-         '.brand{font-weight:800;color:#8b5cf6}select{background:#1d1d3a;color:#fff;border:1px solid #33335c;border-radius:8px;padding:6px 10px;font-size:14px}',
-         '.bar a{color:#9aa;font-size:12px;text-decoration:none;margin-inline-start:auto}',
-         '.wrap{height:calc(100% - 52px);display:flex;align-items:center;justify-content:center;background:#000}',
-         'video{width:100%;height:100%;background:#000}',
-         '#msg{position:fixed;inset:auto 0 0 0;padding:10px;text-align:center;font-size:13px;color:#f88;background:#1a0f16;display:none}</style></head><body>',
-         '<div class="bar"><span class="brand">Clean Player ✓</span><select id="src">', $opts, '</select>',
-         '<a href="', $orig, '" target="_blank" rel="noopener">الصفحة الأصلية</a></div>',
-         '<div class="wrap"><video id="v" controls autoplay playsinline></video></div><div id="msg"></div>',
-         '<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script><script>',
-         'var SOURCES = ', $json, ';',
-         'var v=document.getElementById("v"),sel=document.getElementById("src"),msg=document.getElementById("msg"),hls=null,triedProxy=false;',
-         'function say(t){if(!t){msg.style.display="none";return}msg.textContent=t;msg.style.display="block"}',
-         'function load(idx,useProxy){var s=SOURCES[idx];if(!s)return;triedProxy=!!useProxy;say("");if(hls){hls.destroy();hls=null}',
-         'var url=useProxy?s.url:s.raw;',
-         'if(window.Hls&&Hls.isSupported()){hls=new Hls({lowLatencyMode:true});hls.loadSource(url);hls.attachMedia(v);',
-         'hls.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){})});',
-         'hls.on(Hls.Events.ERROR,function(_,d){if(d&&d.fatal){if(!triedProxy){load(idx,true);return}if(idx+1<SOURCES.length){load(idx+1,false);return}say("تعذّر تشغيل البث — جرّب تحديث الصفحة.")}})}',
-         'else{v.src=url;v.play().catch(function(){})}}',
-         'sel.addEventListener("change",function(){load(parseInt(sel.value,10)||0,false)});',
-         'if(SOURCES.length)load(0,false);else say("ما لقيت مصدر بث بهذه الصفحة.");',
-         '</script></body></html>';
+    $tpl = <<<'HTML'
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Clean Player</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#0b0b16;color:#eee;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,sans-serif}
+.bar{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#14142a;border-bottom:1px solid #26264a;flex-wrap:wrap}
+.brand{font-weight:800;color:#8b5cf6}
+select{background:#1d1d3a;color:#fff;border:1px solid #33335c;border-radius:8px;padding:6px 10px;font-size:14px}
+button#tog{background:#1d1d3a;color:#fff;border:1px solid #33335c;border-radius:8px;padding:6px 10px;font-size:14px;cursor:pointer}
+.bar a{color:#9aa;font-size:12px;text-decoration:none;margin-inline-start:auto}
+.wrap{height:calc(100% - 52px);display:flex;align-items:center;justify-content:center;background:#000}
+video{width:100%;height:100%;background:#000}
+#msg{position:fixed;inset:auto 0 0 0;padding:10px;text-align:center;font-size:13px;color:#f88;background:#1a0f16;display:none}
+</style></head><body>
+<div class="bar"><span class="brand">Clean Player ✓</span><select id="src">__OPTS__</select>
+<button id="tog" type="button">بروكسي</button>
+<a href="__ORIG__" target="_blank" rel="noopener">الصفحة الأصلية</a></div>
+<div class="wrap"><video id="v" controls autoplay playsinline></video></div><div id="msg"></div>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+<script>
+var SOURCES = __JSON__;
+var v=document.getElementById("v"),sel=document.getElementById("src"),msg=document.getElementById("msg"),tog=document.getElementById("tog");
+var hls=null,curIdx=-1,triedProxy=false;
+function say(t){if(!t){msg.style.display="none";return}msg.textContent=t;msg.style.display="block"}
+function diag(s,cb){fetch(s.url+"&info=1").then(function(r){return r.json()}).then(cb).catch(function(){cb(null)})}
+function load(idx,useProxy){
+  curIdx=idx;var s=SOURCES[idx];if(!s)return;
+  triedProxy=!!useProxy;say("");
+  tog.textContent=triedProxy?"مباشر":"بروكسي";
+  if(hls){try{hls.destroy()}catch(e){}hls=null}
+  var url=useProxy?s.url:s.raw;
+  if(window.Hls&&Hls.isSupported()){
+    hls=new Hls({lowLatencyMode:true});hls.loadSource(url);hls.attachMedia(v);
+    hls.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){})});
+    hls.on(Hls.Events.ERROR,function(_,d){
+      if(!d||!d.fatal)return;
+      if(!triedProxy){load(idx,true);return}
+      if(idx+1<SOURCES.length){load(idx+1,false);return}
+      diag(s,function(j){
+        if(j&&j.status>=400)say("المصدر رفض الطلب ("+j.status+") — "+s.label);
+        else say("تعذّر تشغيل البث — "+s.label);
+      });
+    });
+  } else if(!window.__hlsTried){
+    window.__hlsTried=1;
+    var sc=document.createElement("script");
+    sc.src="https://unpkg.com/hls.js@1/dist/hls.min.js";
+    sc.onload=function(){load(idx,useProxy)};
+    sc.onerror=function(){v.src=url;v.play().catch(function(){})};
+    document.head.appendChild(sc);
+  } else { v.src=url; v.play().catch(function(){}) }
+}
+tog.addEventListener("click",function(){if(curIdx>=0)load(curIdx,!triedProxy)});
+sel.addEventListener("change",function(){load(parseInt(sel.value,10)||0,false)});
+if(SOURCES.length)load(0,false);else say("ما لقيت مصدر بث بهذه الصفحة.");
+</script></body></html>
+HTML;
+
+    echo str_replace(['__OPTS__', '__ORIG__', '__JSON__'], [$opts, $orig, $json], $tpl);
 }
 
 function renderError($info, $startUrl) {

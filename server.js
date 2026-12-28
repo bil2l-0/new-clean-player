@@ -13,6 +13,7 @@
 
 const http = require('http');
 const { URL } = require('url');
+const { Readable } = require('stream');
 
 const PORT = process.env.PORT || 3000;
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
@@ -241,7 +242,14 @@ async function fetchPage(url, referer) {
     'Accept-Language': 'ar,en;q=0.9',
   };
   if (referer) headers['Referer'] = referer;
+  let host = '';
+  try { host = new URL(url).host; } catch (e) {}
+  if (host) {
+    const ck = cookieHeader(host);
+    if (ck) headers['Cookie'] = ck;
+  }
   const r = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+  if (host) absorbCookies(host, r.headers);
   const text = await r.text();
   return { status: r.status, text, url: r.url || url };
 }
@@ -282,9 +290,11 @@ function esc(s) {
 }
 
 function renderPlayer(info, originalUrl) {
+  const pageRef = info.pageUrl || originalUrl || '';
   const sources = info.sources.map((s, i) => ({
-    url: '/proxy?u=' + encodeURIComponent(s.url),
+    url: '/proxy?u=' + encodeURIComponent(s.url) + '&r=' + encodeURIComponent(pageRef),
     raw: s.url,
+    ref: pageRef,
     label: (s.name || 'سيرفر ' + (i + 1)) + (s.mobile ? ' · موبايل' : ''),
   }));
 
@@ -302,6 +312,7 @@ function renderPlayer(info, originalUrl) {
   .bar{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#14142a;border-bottom:1px solid #26264a;flex-wrap:wrap}
   .brand{font-weight:800;color:#8b5cf6}
   select{background:#1d1d3a;color:#fff;border:1px solid #33335c;border-radius:8px;padding:6px 10px;font-size:14px}
+  button#tog{background:#1d1d3a;color:#fff;border:1px solid #33335c;border-radius:8px;padding:6px 10px;font-size:14px;cursor:pointer}
   .bar a{color:#9aa;font-size:12px;text-decoration:none;margin-inline-start:auto}
   .wrap{height:calc(100% - 52px);display:flex;align-items:center;justify-content:center;background:#000}
   video{width:100%;height:100%;max-height:100%;background:#000}
@@ -312,6 +323,7 @@ function renderPlayer(info, originalUrl) {
 <div class="bar">
   <span class="brand">Clean Player ✓</span>
   <select id="src">${opts}</select>
+  <button id="tog" type="button">بروكسي</button>
   <a href="${esc(originalUrl)}" target="_blank" rel="noopener">الصفحة الأصلية</a>
 </div>
 <div class="wrap"><video id="v" controls autoplay playsinline></video></div>
@@ -326,12 +338,17 @@ var hls = null, curIdx = -1, triedProxy = false;
 
 function say(t){ if(!t){ msg.style.display='none'; return; } msg.textContent=t; msg.style.display='block'; }
 
+function diag(s, cb){
+  fetch(s.url + '&info=1').then(function(r){ return r.json(); }).then(cb).catch(function(){ cb(null); });
+}
+
 function load(idx, useProxy){
   curIdx = idx;
   var s = SOURCES[idx];
   if(!s) return;
   triedProxy = !!useProxy;
   say('');
+  tog.textContent = triedProxy ? 'مباشر' : 'بروكسي';
   if(hls){ hls.destroy(); hls = null; }
   var url = useProxy ? s.url : s.raw;
   if(window.Hls && Hls.isSupported()){
@@ -340,18 +357,29 @@ function load(idx, useProxy){
     hls.attachMedia(v);
     hls.on(Hls.Events.MANIFEST_PARSED, function(){ v.play().catch(function(){}); });
     hls.on(Hls.Events.ERROR, function(_, d){
-      if(d && d.fatal){
-        if(!triedProxy){ load(idx, true); return; }
-        if(idx + 1 < SOURCES.length){ load(idx + 1, false); return; }
-        say('تعذّر تشغيل البث — جرّب تحديث الصفحة أو الرابط الأصلي.');
-      }
+      if(!d || !d.fatal) return;
+      if(!triedProxy){ load(idx, true); return; }
+      if(idx + 1 < SOURCES.length){ load(idx + 1, false); return; }
+      diag(s, function(j){
+        if(j && j.status >= 400) say('المصدر رفض الطلب (' + j.status + ') — ' + s.label);
+        else say('تعذّر تشغيل البث — ' + s.label);
+      });
     });
+  } else if(!window.__hlsTried){
+    window.__hlsTried = 1;
+    var sc = document.createElement('script');
+    sc.src = 'https://unpkg.com/hls.js@1/dist/hls.min.js';
+    sc.onload = function(){ load(idx, useProxy); };
+    sc.onerror = function(){ v.src = url; v.play().catch(function(){}); };
+    document.head.appendChild(sc);
   } else {
     v.src = url;
     v.play().catch(function(){});
   }
 }
 
+var tog = document.getElementById('tog');
+tog.addEventListener('click', function(){ if(curIdx >= 0) load(curIdx, !triedProxy); });
 sel.addEventListener('change', function(){ load(parseInt(sel.value, 10) || 0, false); });
 if(SOURCES.length) load(0, false); else say('ما لقيت مصدر بث بهذه الصفحة.');
 </script>
@@ -393,42 +421,213 @@ small{color:#889}</style></head>
 /* ------------------------------------------------------------------ *
  *  بروكسي HLS (يضيف Referer عند اللزوم ويصلّح الروابط النسبية)
  * ------------------------------------------------------------------ */
-async function handleProxy(req, res, q) {
-  const target = q.get('u');
-  if (!target || !/^https?:\/\//i.test(target)) { res.writeHead(400); return res.end('bad url'); }
-  const referer = q.get('r') || 'https://912acsss8af382.siiir.online/';
-  try {
-    const headers = { 'User-Agent': UA, 'Referer': referer, 'Origin': new URL(referer).origin };
-    const r = await fetch(target, { headers, signal: AbortSignal.timeout(25000) });
-    const ct = r.headers.get('content-type') || '';
-    const isM3u8 = /mpegurl/i.test(ct) || /\.m3u8/i.test(target.split('?')[0]);
+/**
+ *  v3: أنماط Referer + كوكيز + نطاق نهائي بعد التحويلات + تمرير Range
+ *  — لم نعد نستخدم Referer ثابت: كل قناة تجرّب الأنماط الثلاثة
+ *    (رابط الصفحة → أصل المضيف → بدون Referer) ويُحفظ النمط الناجح لكل مضيف.
+ */
+const REF_MODES = ['page', 'self', 'none'];
+const policyCache = new Map();   // host -> mode ناجح
+const cookieJar = new Map();     // host -> Map(name -> value)
 
-    const base = new URL(target);
-    const prox = (u) => '/proxy?u=' + encodeURIComponent(new URL(u, base).href) + '&r=' + encodeURIComponent(referer);
+function originOf(u) { try { return new URL(u).origin; } catch (e) { return ''; } }
 
-    res.writeHead(r.status, {
-      'Content-Type': ct || (isM3u8 ? 'application/vnd.apple.mpegurl' : 'application/octet-stream'),
-      'Access-Control-Allow-Origin': '*',
-      'Cache-Control': 'no-cache',
-    });
-
-    if (isM3u8) {
-      let text = await r.text();
-      text = text.split(/\r?\n/).map((line) => {
-        const s = line.trim();
-        if (!s) return line;
-        if (s.startsWith('#')) {
-          return line.replace(/URI="([^"]+)"/g, (_, u) => 'URI="' + prox(u) + '"');
-        }
-        return prox(s);
-      }).join('\n');
-      return res.end(text);
-    }
-    return res.end(Buffer.from(await r.arrayBuffer()));
-  } catch (e) {
-    res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('proxy error: ' + e.message);
+function absorbCookies(host, headers) {
+  let list = [];
+  if (typeof headers.getSetCookie === 'function') list = headers.getSetCookie();
+  else { const sc = headers.get('set-cookie'); if (sc) list = [sc]; }
+  if (!list.length) return;
+  if (!cookieJar.has(host)) cookieJar.set(host, new Map());
+  const jar = cookieJar.get(host);
+  if (jar.size > 40) jar.clear();
+  for (const raw of list) {
+    const first = String(raw).split(';')[0];
+    const i = first.indexOf('=');
+    if (i > 0) jar.set(first.slice(0, i).trim(), first.slice(i + 1).trim());
   }
+}
+
+function cookieHeader(host) {
+  const jar = cookieJar.get(host);
+  if (!jar || !jar.size) return '';
+  return [...jar].map(([k, v]) => k + '=' + v).join('; ');
+}
+
+function refForMode(mode, target, pageRef) {
+  if (mode === 'page') return pageRef || '';
+  if (mode === 'self') return originOf(target) + '/';
+  return '';
+}
+
+/** يجلب من المصدر مع تجربة أنماط Referer بالترتيب حتى 2xx/3xx */
+async function upstreamFetch(target, opt) {
+  const host = new URL(target).host;
+  const known = policyCache.get(host);
+  const order = known ? [known, ...REF_MODES.filter((m) => m !== known)] : REF_MODES.slice();
+
+  let lastRes = null, lastMode = null, lastErr = '';
+  for (const mode of order) {
+    const headers = { 'User-Agent': UA, 'Accept': '*/*', 'Accept-Language': 'ar,en;q=0.9' };
+    const ref = refForMode(mode, target, opt.pageRef);
+    if (ref) {
+      headers['Referer'] = ref;
+      const o = originOf(ref);
+      if (o) headers['Origin'] = o;
+    }
+    if (opt.range) headers['Range'] = opt.range;
+    const ck = cookieHeader(host);
+    if (ck) headers['Cookie'] = ck;
+
+    let r;
+    try {
+      r = await fetch(target, {
+        headers,
+        method: opt.method || 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(opt.timeout || 30000),
+      });
+    } catch (e) {
+      lastErr = e && e.message ? e.message : 'fetch failed';
+      continue;
+    }
+    absorbCookies(host, r.headers);
+
+    if (r.status >= 200 && r.status < 400) {
+      policyCache.set(host, mode);
+      return { res: r, mode, err: '' };
+    }
+    // 401/403/400 → غالباً Referer/Origin غير مناسب: نجرّب النمط التالي
+    try { await r.arrayBuffer(); } catch (e) {}
+    lastRes = r; lastMode = mode;
+    if (![400, 401, 403, 451].includes(r.status)) break;
+  }
+  return { res: lastRes, mode: lastMode, err: lastRes ? '' : (lastErr || 'upstream failed') };
+}
+
+/** يعيد كتابة playlist بحيث تمر كل روابطها عبر /proxy */
+function rewritePlaylist(text, base, prox) {
+  return text.split(/\r?\n/).map((rawLine) => {
+    const s = rawLine.trim();
+    if (!s) return rawLine;
+    if (s.startsWith('#')) {
+      return rawLine
+        .replace(/URI="([^"]+)"/g, (m, u) => 'URI="' + prox(u) + '"')
+        .replace(/URI='([^']+)'/g, (m, u) => "URI='" + prox(u) + "'");
+    }
+    return prox(s);
+  }).join('\n');
+}
+
+async function handleProxy(req, res, q) {
+  const CORS = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': '*',
+    'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS',
+  };
+
+  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+
+  const target = q.get('u');
+  if (!target || !/^https?:\/\//i.test(target)) {
+    res.writeHead(400, { ...CORS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('bad url');
+  }
+
+  const pageRef = q.get('r') || '';
+  const probe = q.get('info') === '1';
+  const head = req.method === 'HEAD';
+
+  const up = await upstreamFetch(target, {
+    pageRef,
+    range: req.headers.range,
+    method: head ? 'HEAD' : 'GET',
+    timeout: 30000,
+  });
+  const r = up.res;
+
+  if (!r) {
+    res.writeHead(502, { ...CORS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('proxy error: ' + (up.err || 'upstream'));
+  }
+
+  const finalUrl = r.url || target;
+  let base;
+  try { base = new URL(finalUrl); } catch (e) { base = new URL(target); }
+
+  const prox = (raw) => {
+    let abs;
+    try { abs = new URL(normUrl(raw), base).href; } catch (e) { return raw; }
+    if (!/^https?:/i.test(abs)) return raw;
+    return '/proxy?u=' + encodeURIComponent(abs) + (pageRef ? '&r=' + encodeURIComponent(pageRef) : '');
+  };
+
+  const ct = (r.headers.get('content-type') || '').toLowerCase();
+  const ctIsPlaylist = /mpegurl|m3u8/.test(ct);
+  const urlLooksPlaylist = /\.m3u8(\?|#|$)/i.test(base.pathname) || /\.m3u8(\?|#|$)/i.test(target);
+  const ctIsBinary = !ctIsPlaylist && !urlLooksPlaylist &&
+    (/^(video|audio|image)\//.test(ct) || /application\/(octet-stream|mpd)/.test(ct));
+  const urlLooksBinary = !ctIsPlaylist &&
+    /\.(ts|m4s|mp4|m4a|aac|mpd|key)(\?|#|$)/i.test(base.pathname);
+
+  if (probe) {
+    const info = {
+      target, finalUrl, status: r.status, contentType: ct,
+      mode: up.mode, playlist: ctIsPlaylist || urlLooksPlaylist,
+      range: !!req.headers.range,
+    };
+    try { await r.arrayBuffer(); } catch (e) {}
+    res.writeHead(200, { ...CORS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(info));
+  }
+
+  if (head) {
+    res.writeHead(r.status, { ...CORS, 'Content-Type': ct || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    return res.end();
+  }
+
+  // --- بث المقاطع مباشرة (ذاكرة أقل + يدعم Range) ---
+  if (ctIsBinary || urlLooksBinary) {
+    const h = { ...CORS, 'Content-Type': ct || 'application/octet-stream' };
+    if (r.headers.get('content-length')) h['Content-Length'] = r.headers.get('content-length');
+    if (r.headers.get('content-range')) h['Content-Range'] = r.headers.get('content-range');
+    if (r.headers.get('accept-ranges')) h['Accept-Ranges'] = r.headers.get('accept-ranges');
+    h['Cache-Control'] = 'public, max-age=600';
+    res.writeHead(r.status, h);
+    if (!r.body) return res.end();
+    try {
+      const stream = Readable.fromWeb(r.body);
+      stream.on('error', function () { try { res.end(); } catch (e) {} });
+      res.on('close', function () { try { stream.destroy(); } catch (e) {} });
+      stream.pipe(res);
+    } catch (e) {
+      res.end();
+    }
+    return;
+  }
+
+  // --- باقي الأنواع: نقرأ المحتوى ونشوف هل هو playlist فعلاً ---
+  let buf;
+  try { buf = Buffer.from(await r.arrayBuffer()); }
+  catch (e) { res.writeHead(502, { ...CORS, 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('read error'); }
+
+  const isPlaylist = ctIsPlaylist || urlLooksPlaylist || /^\s*#EXTM3U/.test(buf.subarray(0, 16).toString('utf8'));
+
+  if (isPlaylist) {
+    const text = rewritePlaylist(buf.toString('utf8'), base, prox);
+    res.writeHead(200, {
+      ...CORS,
+      'Content-Type': 'application/vnd.apple.mpegurl',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(text);
+  }
+
+  res.writeHead(r.status, {
+    ...CORS,
+    'Content-Type': ct || 'application/octet-stream',
+    'Cache-Control': 'public, max-age=600',
+  });
+  return res.end(buf);
 }
 
 /* ------------------------------------------------------------------ *

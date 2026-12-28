@@ -13,6 +13,62 @@ $MATCH_ORIGIN = 'https://siretv.kora-live.app/?m=';
 
 /* ------------------------------------------------------------------ */
 
+
+function cpIsPublicIp($ip) {
+    return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+}
+function cpAssertPublicUrl($url) {
+    $p = parse_url((string)$url);
+    if (!$p || !in_array(strtolower($p['scheme'] ?? ''), ['http','https'], true) || empty($p['host']) || isset($p['user']) || isset($p['pass'])) {
+        throw new RuntimeException('URL not allowed');
+    }
+    $host = strtolower(trim($p['host'], '[]'));
+    if ($host === 'localhost' || substr($host, -10) === '.localhost' || substr($host, -6) === '.local' || substr($host, -9) === '.internal') {
+        throw new RuntimeException('Private host blocked');
+    }
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+        if (!cpIsPublicIp($host)) throw new RuntimeException('Private IP blocked');
+        return true;
+    }
+    $ips = [];
+    $a = @gethostbynamel($host);
+    if (is_array($a)) $ips = array_merge($ips, $a);
+    if (function_exists('dns_get_record')) {
+        $aaaa = @dns_get_record($host, DNS_AAAA);
+        if (is_array($aaaa)) foreach ($aaaa as $row) if (!empty($row['ipv6'])) $ips[] = $row['ipv6'];
+    }
+    if (!$ips) throw new RuntimeException('DNS lookup failed');
+    foreach (array_unique($ips) as $ip) if (!cpIsPublicIp($ip)) throw new RuntimeException('Non-public DNS target blocked');
+    return true;
+}
+function cpHlsAbsUrl($u, $base) {
+    $raw = normUrl($u);
+    $abs = absUrl($raw, $base);
+    $isRelative = !preg_match('#^(?:[a-z][a-z0-9+.-]*:)?//#i', $raw) && !preg_match('#^https?://#i', $raw);
+    if (!$isRelative) return $abs;
+    $bq = parse_url($base, PHP_URL_QUERY) ?: '';
+    $aq = parse_url($abs, PHP_URL_QUERY) ?: '';
+    if ($bq === '') return $abs;
+    $present = [];
+    foreach (explode('&', $aq) as $part) {
+        if ($part === '') continue;
+        $key = explode('=', $part, 2)[0];
+        $present[rawurldecode($key)] = true;
+    }
+    $inherit = [];
+    foreach (explode('&', $bq) as $part) {
+        if ($part === '') continue;
+        $key = explode('=', $part, 2)[0];
+        if (!isset($present[rawurldecode($key)])) $inherit[] = $part;
+    }
+    if (!$inherit) return $abs;
+    $hash = strpos($abs, '#');
+    $fragment = $hash === false ? '' : substr($abs, $hash);
+    if ($hash !== false) $abs = substr($abs, 0, $hash);
+    $sep = strpos($abs, '?') === false ? '?' : '&';
+    return $abs . $sep . implode('&', $inherit) . $fragment;
+}
+
 function normUrl($u) {
     $u = html_entity_decode(trim((string)$u), ENT_QUOTES | ENT_HTML5, 'UTF-8');
     $u = str_replace(['\\/', '\\u0026', '\\u003d'], ['/', '&', '='], $u);
@@ -117,11 +173,12 @@ function extractSources($html, $pageUrl) {
             $json = json_decode($dec, true);
             if (!$json) continue;
             $walk = function ($o) use (&$walk, $push) {
-                if (is_array($o)) {
+                if (!is_array($o)) return;
+                // json_decode(..., true) maps JSON objects to associative arrays and JSON lists to indexed arrays.
+                if (function_exists('array_is_list') ? array_is_list($o) : (array_keys($o) === range(0, count($o) - 1))) {
                     foreach ($o as $v) $walk($v);
                     return;
                 }
-                if (!is_array($o)) return;
                 $u  = $o['url'] ?? $o['path'] ?? $o['link'] ?? $o['stream'] ?? $o['src'] ?? null;
                 $mu = $o['mobile_url'] ?? $o['mobileUrl'] ?? $o['mobile_path'] ?? $o['mobilePath'] ?? $o['murl'] ?? null;
                 $nm = $o['name'] ?? $o['title'] ?? $o['label'] ?? $o['quality'] ?? '';
@@ -229,7 +286,9 @@ function proxyForUrl($url) {
     return $p;
 }
 
-function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method = 'GET', $accept = '*/*') {
+function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method = 'GET', $accept = '*/*', $redirects = 0) {
+    if ($redirects > 8) return ['status' => 0, 'url' => $url, 'contentType' => '', 'body' => '', 'err' => 'too many redirects', 'headers' => [], 'setCookie' => []];
+    try { cpAssertPublicUrl($url); } catch (Throwable $e) { return ['status' => 0, 'url' => $url, 'contentType' => '', 'body' => '', 'err' => $e->getMessage(), 'headers' => [], 'setCookie' => []]; }
     $headers = ['Accept: ' . $accept, 'Accept-Language: ar,en;q=0.9'];
     if ($referer) {
         $headers[] = 'Referer: ' . $referer;
@@ -244,8 +303,8 @@ function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method
         $respHeaders = [];
         $opts = [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS => 8,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_MAXREDIRS => 0,
             CURLOPT_TIMEOUT => $timeout,
             CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_USERAGENT => $UA,
@@ -275,6 +334,10 @@ function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method
             'setCookie' => $respHeaders['set-cookie'] ?? [],
         ];
         curl_close($ch);
+        if ($res['status'] >= 300 && $res['status'] < 400 && !empty($respHeaders['location'][0])) {
+            $next = absUrl($respHeaders['location'][0], $url);
+            return httpGet($next, $referer, $UA, $timeout, $extraHeaders, $method, $accept, $redirects + 1);
+        }
         return $res;
     }
 
@@ -315,7 +378,7 @@ function httpGet($url, $referer, $UA, $timeout = 20, $extraHeaders = [], $method
             }
         }
         $ct = $hdr['content-type'][0] ?? '';
-        if ($status >= 300 && $status < 400 && $loc) { $cur = absUrl($loc, $cur); continue; }
+        if ($status >= 300 && $status < 400 && $loc) { $cur = absUrl($loc, $cur); try { cpAssertPublicUrl($cur); } catch (Throwable $e) { return ['status'=>0,'url'=>$cur,'contentType'=>'','body'=>'','err'=>$e->getMessage(),'headers'=>[],'setCookie'=>[]]; } continue; }
         return [
             'status' => $status, 'url' => $cur, 'contentType' => $ct,
             'body' => $body === false ? '' : $body, 'err' => '',
@@ -529,7 +592,7 @@ if (isset($_GET['proxy'])) {
         header('Content-Type: application/vnd.apple.mpegurl');
         header('Cache-Control: no-store');
         $prox = function ($u) use ($finalUrl, $pageRef) {
-            $abs = absUrl($u, $finalUrl);
+            $abs = cpHlsAbsUrl($u, $finalUrl);
             return '?proxy=1&u=' . rawurlencode($abs) . ($pageRef !== '' ? '&r=' . rawurlencode($pageRef) : '');
         };
         echo rewritePlaylist($body, $finalUrl, $prox);

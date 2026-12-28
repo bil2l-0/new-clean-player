@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Clean Player — SirTV (بدون إعلانات)
 // @namespace    zaka-clean-player
-// @version      2.0.0
+// @version      2.1.0
 // @description  مشغّل نظيف بدون إعلانات — يدعم بنية SirTV الجديدة (data-url / data-mobile-url) والقديمة (data-path / data-mobile-path)
 // @match        *://*/*player*
 // @run-at       document-start
@@ -175,31 +175,73 @@
     var v = document.getElementById('cp-v');
     var sel = document.getElementById('cp-src');
     var msg = document.getElementById('msg');
-    var hls = null, cur = 0;
+    var hls = null, cur = 0, seq = 0, watchdog = 0;
 
     function say(t) { if (!t) { msg.style.display = 'none'; return; } msg.textContent = t; msg.style.display = 'block'; }
+    function clearWatch() { if (watchdog) { clearTimeout(watchdog); watchdog = 0; } }
+
+    ['loadedmetadata', 'canplay', 'playing'].forEach(function (ev) {
+      v.addEventListener(ev, function () { clearWatch(); });
+    });
 
     function load(i) {
-      cur = i;
       var src = list[i];
       if (!src) return;
+      cur = i;
       say('');
+      var my = ++seq;
+      clearWatch();
       if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
-      if (window.Hls && Hls.isSupported()) {
-        hls = new Hls({ lowLatencyMode: true });
-        hls.loadSource(src.url);
-        hls.attachMedia(v);
-        hls.on(Hls.Events.MANIFEST_PARSED, function () { v.play().catch(function () {}); });
-        hls.on(Hls.Events.ERROR, function (_, d) {
-          if (d && d.fatal) {
-            if (i + 1 < list.length) { load(i + 1); return; }
-            say('تعذّر تشغيل البث — حدّث الصفحة أو افتح الرابط الأصلي.');
-          }
-        });
-      } else {
-        v.src = src.url;
-        v.play().catch(function () {});
+      try { v.pause(); } catch (e) {}
+
+      function fail() {
+        if (my !== seq) return;
+        clearWatch();
+        if (i + 1 < list.length) { load(i + 1); return; }
+        say('تعذّر تشغيل البث — حدّث الصفحة أو افتح الرابط الأصلي.');
       }
+
+      function nativePlay() {
+        function cleanup() {
+          try {
+            v.removeEventListener('error', onErr);
+            v.removeEventListener('loadedmetadata', onOk);
+            v.removeEventListener('playing', onOk);
+          } catch (e) {}
+        }
+        function onErr() { cleanup(); fail(); }
+        function onOk() { cleanup(); }
+        v.addEventListener('error', onErr);
+        v.addEventListener('loadedmetadata', onOk);
+        v.addEventListener('playing', onOk);
+        try {
+          v.src = src.url;
+          v.load();
+          var p = v.play();
+          if (p && p.catch) p.catch(function () {});
+        } catch (e) { cleanup(); fail(); }
+      }
+
+      if (window.Hls && Hls.isSupported()) {
+        try {
+          hls = new Hls({ lowLatencyMode: true });
+          hls.loadSource(src.url);
+          hls.attachMedia(v);
+          hls.on(Hls.Events.MANIFEST_PARSED, function () { v.play().catch(function () {}); });
+          hls.on(Hls.Events.ERROR, function (_, d) {
+            if (!d || !d.fatal) return;
+            fail();
+          });
+        } catch (e) { nativePlay(); }
+      } else {
+        nativePlay();
+      }
+
+      watchdog = setTimeout(function () {
+        if (my !== seq) return;
+        var started = (v.readyState >= 2) || (v.currentTime > 0.1);
+        if (!started) fail();
+      }, 10000);
     }
 
     sel.addEventListener('change', function () { load(parseInt(sel.value, 10) || 0); });
@@ -210,7 +252,20 @@
     var v = document.getElementById('cp-v');
     var sel = document.getElementById('cp-src');
     if (!v) return;
-    v.src = list[0].url;
-    sel.addEventListener('change', function () { v.src = list[parseInt(sel.value, 10) || 0].url; v.play().catch(function () {}); });
+    var cur = 0;
+    function play(i) {
+      if (!list[i]) return;
+      cur = i;
+      try { v.pause(); } catch (e) {}
+      v.src = list[i].url;
+      try { v.load(); } catch (e) {}
+      var p = v.play();
+      if (p && p.catch) p.catch(function () {});
+    }
+    v.addEventListener('error', function () {
+      if (cur + 1 < list.length) play(cur + 1);
+    });
+    sel.addEventListener('change', function () { play(parseInt(sel.value, 10) || 0); });
+    play(0);
   }
 })();

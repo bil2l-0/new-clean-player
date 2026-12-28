@@ -14,6 +14,8 @@
 const http = require('http');
 const { URL } = require('url');
 const { Readable } = require('stream');
+const dns = require('dns').promises;
+const net = require('net');
 
 const PORT = process.env.PORT || 3000;
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
@@ -22,6 +24,55 @@ const MATCH_ORIGIN = 'https://siretv.kora-live.app/?m=';
 /* ------------------------------------------------------------------ *
  *  أدوات مساعدة
  * ------------------------------------------------------------------ */
+
+
+// Prevent SSRF: only public HTTP(S) destinations are allowed, including redirects.
+function isPublicAddress(address) {
+  const family = net.isIP(address);
+  if (family === 4) {
+    const p = address.split('.').map(Number);
+    const [a,b] = p;
+    return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 192 && b === 0) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+      (a === 203 && b === 0));
+  }
+  if (family === 6) {
+    const x = address.toLowerCase();
+    return x.startsWith('2') || x.startsWith('3'); // global unicast 2000::/3 only
+  }
+  return false;
+}
+
+async function assertPublicUrl(value) {
+  const u = new URL(value);
+  if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) throw new Error('URL not allowed');
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) throw new Error('Private host blocked');
+  if (net.isIP(host)) {
+    if (!isPublicAddress(host)) throw new Error('Private IP blocked');
+    return u;
+  }
+  const rows = await dns.lookup(host, { all: true, verbatim: true });
+  if (!rows.length || rows.some(x => !isPublicAddress(x.address))) throw new Error('Non-public DNS target blocked');
+  return u;
+}
+
+async function safeFetch(value, options) {
+  let current = String(value);
+  for (let hop = 0; hop <= 8; hop++) {
+    const u = await assertPublicUrl(current);
+    const response = await fetch(u.href, { ...options, redirect: 'manual' });
+    if (![301,302,303,307,308].includes(response.status)) return response;
+    const location = response.headers.get('location');
+    if (!location) return response;
+    try { await response.arrayBuffer(); } catch (_) {}
+    current = new URL(location, u).href;
+  }
+  throw new Error('Too many redirects');
+}
 
 function decodeEntities(s) {
   return String(s || '')
@@ -248,7 +299,7 @@ async function fetchPage(url, referer) {
     const ck = cookieHeader(host);
     if (ck) headers['Cookie'] = ck;
   }
-  const r = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+  const r = await safeFetch(url, { headers, signal: AbortSignal.timeout(20000) });
   if (host) absorbCookies(host, r.headers);
   const text = await r.text();
   return { status: r.status, text, url: r.url || url };
@@ -480,10 +531,9 @@ async function upstreamFetch(target, opt) {
 
     let r;
     try {
-      r = await fetch(target, {
+      r = await safeFetch(target, {
         headers,
         method: opt.method || 'GET',
-        redirect: 'follow',
         signal: AbortSignal.timeout(opt.timeout || 30000),
       });
     } catch (e) {
@@ -556,7 +606,19 @@ async function handleProxy(req, res, q) {
 
   const prox = (raw) => {
     let abs;
-    try { abs = new URL(normUrl(raw), base).href; } catch (e) { return raw; }
+    try {
+      const value = normUrl(raw);
+      const relative = !/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value) && !/^https?:/i.test(value);
+      const resolved = new URL(value, base);
+      // Signed HLS origins commonly require the parent playlist query on relative child playlists/segments.
+      if (relative && base.search) {
+        const inherited = new URLSearchParams(base.search);
+        const own = new URLSearchParams(resolved.search);
+        for (const [k, v] of inherited) if (!own.has(k)) own.append(k, v);
+        resolved.search = own.toString();
+      }
+      abs = resolved.href;
+    } catch (e) { return raw; }
     if (!/^https?:/i.test(abs)) return raw;
     return '/proxy?u=' + encodeURIComponent(abs) + (pageRef ? '&r=' + encodeURIComponent(pageRef) : '');
   };
